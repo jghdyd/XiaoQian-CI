@@ -1,0 +1,360 @@
+name: Private XiaoQian validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Private XiaoQian branch or tag to validate"
+        required: true
+        type: string
+        default: "fix/keystore-policy-diagnostic-visible-panel"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xiaoqian-private-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      VAULT_REPO: jghdyd/ghbuilder-studio
+      SOURCE_REPO: jghdyd/XiaoQian
+
+    steps:
+      - name: Prepare private report workspace
+        run: mkdir -p "$RUNNER_TEMP/xiaoqian-ci-logs"
+
+      - name: Checkout private XiaoQian source
+        id: source_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jghdyd/XiaoQian
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.XIAOQIAN_SOURCE_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9 without cache
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "8.9"
+          cache-disabled: true
+
+      - name: Create a fresh ephemeral CI-only signing key
+        working-directory: source
+        run: |
+          set +x
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/xiaoqian-ci-only.jks" \
+            -storetype JKS \
+            -storepass "ci-only-store-password" \
+            -keypass "ci-only-key-password" \
+            -alias xiaoqian \
+            -keyalg RSA -keysize 2048 -validity 2 \
+            -dname "CN=XiaoQian Public CI, OU=Test Only, O=CI, L=CI, ST=CI, C=US" \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/key-generation.log" 2>&1
+          chmod 600 "$RUNNER_TEMP/xiaoqian-ci-only.jks"
+
+      - name: Run private-memory and backup static security guard
+        id: static_guard
+        working-directory: source
+        run: |
+          set +x
+          set +e
+          python3 scripts/check_memory_fail_closed.py \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/static-guard.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "Static security guard passed."
+          else
+            echo "Static security guard failed. Details are retained in the private report."
+          fi
+          exit "$status"
+
+      - name: Run isolated biometric JVM unit tests
+        id: unit_tests
+        if: steps.static_guard.outcome == 'success'
+        working-directory: source
+        run: |
+          set +x
+          set +e
+          gradle --no-daemon --console=plain \
+            :app:testBiometricIsolatedDebugUnitTest \
+            :app:testBiometricIsolatedFreshDebugUnitTest \
+            :app:testBiometricIsolatedFresh2DebugUnitTest \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/unit-tests.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "All isolated biometric JVM unit-test tasks completed."
+          else
+            echo "JVM unit tests failed. Details are retained in the private report."
+          fi
+          exit "$status"
+
+      - name: Verify required biometric policy test reports
+        id: verify_reports
+        if: steps.unit_tests.outcome == 'success'
+        working-directory: source
+        run: |
+          set +x
+          set +e
+          python3 scripts/verify_biometric_policy_unit_reports.py \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/verify-reports.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "Required biometric policy reports passed."
+          else
+            echo "Biometric policy report verification failed. Details are retained in the private report."
+          fi
+          exit "$status"
+
+      - name: Build isolated diagnostic APK with ephemeral signing
+        id: build_apk
+        if: steps.verify_reports.outcome == 'success'
+        working-directory: source
+        env:
+          XIAOQIAN_KEYSTORE_PATH: ${{ runner.temp }}/xiaoqian-ci-only.jks
+          XIAOQIAN_STORE_PASSWORD: ci-only-store-password
+          XIAOQIAN_KEY_PASSWORD: ci-only-key-password
+        run: |
+          set +x
+          set +e
+          gradle --no-daemon --console=plain \
+            :app:assembleBiometricIsolatedFresh2Debug \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/apk-build.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "Isolated diagnostic APK build completed."
+          else
+            echo "APK build failed. Details are retained in the private report."
+          fi
+          exit "$status"
+
+      - name: Verify APK package identity and ephemeral signature
+        id: verify_apk
+        if: steps.build_apk.outcome == 'success'
+        working-directory: source
+        env:
+          XIAOQIAN_KEYSTORE_PATH: ${{ runner.temp }}/xiaoqian-ci-only.jks
+          XIAOQIAN_STORE_PASSWORD: ci-only-store-password
+        run: |
+          set +x
+          set +e
+          {
+            set -euo pipefail
+            apk="app/build/outputs/apk/biometricIsolatedFresh2/debug/app-biometricIsolatedFresh2-debug.apk"
+            test -s "$apk"
+            aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+            apksigner="$(dirname "$aapt")/apksigner"
+            test -x "$aapt" && test -x "$apksigner"
+            actual_package="$("$aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+            test "$actual_package" = "com.xiaoqian.app.biometriclockout.diagnosticfresh2"
+            "$apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/xiaoqian-ci-logs/apksigner-details.txt"
+            expected_cert="$(keytool -exportcert -alias xiaoqian -keystore "$XIAOQIAN_KEYSTORE_PATH" -storepass "$XIAOQIAN_STORE_PASSWORD" | sha256sum | awk '{print tolower($1)}')"
+            actual_cert="$(sed -nE 's/.*certificate SHA-256 digest: ([0-9A-Fa-f:]+).*/\1/p' "$RUNNER_TEMP/xiaoqian-ci-logs/apksigner-details.txt" | head -n 1 | tr -d ':' | tr 'A-F' 'a-f')"
+            test -n "$expected_cert" && test "$actual_cert" = "$expected_cert"
+            test "$(grep -Ec 'certificate SHA-256 digest:' "$RUNNER_TEMP/xiaoqian-ci-logs/apksigner-details.txt")" = 1
+            sha256sum "$apk" > "$RUNNER_TEMP/xiaoqian-ci-logs/apk-sha256.txt"
+            printf 'Verified package: %s\n' "$actual_package"
+          } > "$RUNNER_TEMP/xiaoqian-ci-logs/apk-verification.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "APK package and ephemeral signing certificate verified."
+          else
+            echo "APK package/signature verification failed. Details are retained in the private report."
+          fi
+          exit "$status"
+
+      - name: Enable KVM for API 35 emulator
+        if: steps.verify_apk.outcome == 'success'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android API 35 instrumentation tests
+        id: instrumentation
+        if: steps.verify_apk.outcome == 'success'
+        timeout-minutes: 30
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: -no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: |
+            set +x
+            set +e
+            cd source
+            gradle --no-daemon --console=plain \
+              :app:connectedBiometricIsolatedFresh2DebugAndroidTest \
+              > "$RUNNER_TEMP/xiaoqian-ci-logs/api35-instrumentation.log" 2>&1
+            status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "API 35 instrumentation tests completed."
+            else
+              echo "API 35 instrumentation tests failed. Details are retained in the private report."
+            fi
+            exit "$status"
+
+      - name: Collect private validation report
+        id: collect_report
+        if: always()
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_CHECKOUT: ${{ steps.source_checkout.outcome }}
+          STATIC_GUARD: ${{ steps.static_guard.outcome }}
+          UNIT_TESTS: ${{ steps.unit_tests.outcome }}
+          VERIFY_REPORTS: ${{ steps.verify_reports.outcome }}
+          BUILD_APK: ${{ steps.build_apk.outcome }}
+          VERIFY_APK: ${{ steps.verify_apk.outcome }}
+          INSTRUMENTATION: ${{ steps.instrumentation.outcome }}
+        run: |
+          set +x
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/xiaoqian-ci-bundle"
+          mkdir -p "$bundle/logs" "$bundle/reports"
+          cp "$RUNNER_TEMP"/xiaoqian-ci-logs/* "$bundle/logs/" 2>/dev/null || true
+
+          source_commit="unavailable"
+          if [ -d source/.git ]; then
+            source_commit="$(git -C source rev-parse HEAD)"
+          fi
+
+          if [ -d source/app/build/test-results ]; then
+            cp -R source/app/build/test-results "$bundle/reports/jvm-test-results"
+          fi
+          if [ -d source/app/build/reports/tests ]; then
+            cp -R source/app/build/reports/tests "$bundle/reports/jvm-test-reports"
+          fi
+          if [ -d source/app/build/reports/androidTests/connected ]; then
+            cp -R source/app/build/reports/androidTests/connected "$bundle/reports/android-api35"
+          fi
+          if [ -d source/app/build/outputs/androidTest-results/connected ]; then
+            cp -R source/app/build/outputs/androidTest-results/connected "$bundle/reports/android-api35-raw"
+          fi
+
+          apk="source/app/build/outputs/apk/biometricIsolatedFresh2/debug/app-biometricIsolatedFresh2-debug.apk"
+          if [ -s "$apk" ]; then
+            mkdir -p "$bundle/apk"
+            cp "$apk" "$bundle/apk/"
+          fi
+
+          {
+            echo "XiaoQian private CI validation"
+            echo "source_repository=$SOURCE_REPO"
+            echo "source_ref=$SOURCE_REF"
+            echo "source_commit=$source_commit"
+            echo "controller_run_id=$GITHUB_RUN_ID"
+            echo "controller_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "controller_commit=$GITHUB_SHA"
+            echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "source_checkout=$SOURCE_CHECKOUT"
+            echo "static_guard=$STATIC_GUARD"
+            echo "unit_tests=$UNIT_TESTS"
+            echo "verify_reports=$VERIFY_REPORTS"
+            echo "build_apk=$BUILD_APK"
+            echo "verify_apk=$VERIFY_APK"
+            echo "api35_instrumentation=$INSTRUMENTATION"
+            echo "signing=ephemeral-ci-only"
+            echo "gradle_cache=disabled"
+            echo "public_artifacts=none"
+          } > "$bundle/summary.txt"
+
+          (cd "$bundle" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+          package="$RUNNER_TEMP/xiaoqian-ci-report-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+          tar -czf "$package" -C "$RUNNER_TEMP" xiaoqian-ci-bundle
+          echo "package_path=$package" >> "$GITHUB_OUTPUT"
+          echo "Private validation bundle prepared."
+
+      - name: Upload report and test APK to private vault
+        id: private_upload
+        if: always() && steps.collect_report.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.XIAOQIAN_VAULT_WRITE_TOKEN }}
+          VAULT_REPO: jghdyd/ghbuilder-studio
+        run: |
+          set +x
+          set +e
+          tag="xiaoqian-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$RUNNER_TEMP/xiaoqian-ci-report-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" \
+            --repo "$VAULT_REPO" \
+            --title "XiaoQian CI validation ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}" \
+            --notes "Private test-only validation bundle. Ephemeral CI signing only; not a production release." \
+            --prerelease \
+            --target main \
+            > "$RUNNER_TEMP/xiaoqian-ci-logs/private-vault-upload.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "Private report and test-only APK uploaded to the private vault."
+            echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "Private vault upload failed. No report or APK was published publicly."
+          fi
+          exit "$status"
+
+      - name: Final validation status
+        if: always()
+        env:
+          SOURCE_CHECKOUT: ${{ steps.source_checkout.outcome }}
+          STATIC_GUARD: ${{ steps.static_guard.outcome }}
+          UNIT_TESTS: ${{ steps.unit_tests.outcome }}
+          VERIFY_REPORTS: ${{ steps.verify_reports.outcome }}
+          BUILD_APK: ${{ steps.build_apk.outcome }}
+          VERIFY_APK: ${{ steps.verify_apk.outcome }}
+          INSTRUMENTATION: ${{ steps.instrumentation.outcome }}
+          COLLECT_REPORT: ${{ steps.collect_report.outcome }}
+          PRIVATE_UPLOAD: ${{ steps.private_upload.outcome }}
+          RELEASE_TAG: ${{ steps.private_upload.outputs.release_tag }}
+        run: |
+          {
+            echo "### XiaoQian private validation"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Source checkout | $SOURCE_CHECKOUT |"
+            echo "| Static security guard | $STATIC_GUARD |"
+            echo "| Isolated JVM unit tests | $UNIT_TESTS |"
+            echo "| Biometric report verification | $VERIFY_REPORTS |"
+            echo "| Test-only APK build | $BUILD_APK |"
+            echo "| APK identity/signature | $VERIFY_APK |"
+            echo "| API 35 instrumentation | $INSTRUMENTATION |"
+            echo "| Private report packaging | $COLLECT_REPORT |"
+            echo "| Private vault upload | $PRIVATE_UPLOAD |"
+            if [ -n "$RELEASE_TAG" ]; then
+              echo ""
+              echo "Private vault release tag: \`$RELEASE_TAG\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$SOURCE_CHECKOUT" != "success" ] ||
+             [ "$STATIC_GUARD" != "success" ] ||
+             [ "$UNIT_TESTS" != "success" ] ||
+             [ "$VERIFY_REPORTS" != "success" ] ||
+             [ "$BUILD_APK" != "success" ] ||
+             [ "$VERIFY_APK" != "success" ] ||
+             [ "$INSTRUMENTATION" != "success" ] ||
+             [ "$COLLECT_REPORT" != "success" ] ||
+             [ "$PRIVATE_UPLOAD" != "success" ]; then
+            echo "Validation incomplete or failed. Detailed output is retained in the private vault when upload succeeded."
+            exit 1
+          fi
+          echo "All validation stages passed and the private report was uploaded."
